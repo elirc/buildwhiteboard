@@ -1,57 +1,33 @@
 # 08. HTTP envelopes and error origins
 
-A document command reaches storage only after passing several adapter boundaries. [server/index.js](../../server/index.js) implements origin checks, URL decoding, method/path dispatch, body accumulation, JSON parsing, allowed-field checks, store calls, and error mapping. Reading this path as one undifferentiated request handler makes it easy to assert the wrong status or miss which work has already occurred.
+A metadata command passes these gates in order (`server/index.js:101-169`). The first failing gate decides the status, so a fixture with several defects only tests the first.
 
-## Origin checks occur before route dispatch
+| # | Gate | Line | Failure |
+| --- | --- | --- | --- |
+| 1 | `Origin` present and not allowed | `:102-105` | 403 (no `Origin` header → allowed) |
+| 2 | `OPTIONS` | `:112-116` | 204, no routing |
+| 3 | `decodeURIComponent(pathname)` | `:118-123` | 400 "Invalid URL." |
+| 4 | route match (`/health`, `/api/documents`, `/api/documents/<one segment>`) | `:124-162` | 404 "Route not found." (no 405 for wrong methods) |
+| 5 | `validateId` on the path segment | `:143` | 400 |
+| 6 | body: > 16 KiB received | `:31`, `:37` | 413 (after the whole body has been read) |
+| 7 | `Content-Type` does not start with `application/json` | `:38-39` | 415 (a prefix check, not a media-type parser) |
+| 8 | JSON parse of the concatenated bytes | `:40-45` | 400 "Malformed JSON." |
+| 9 | non-object, array, or a key outside the allowed list | `:46-52` | 400 "Unexpected request fields." |
+| 10 | store validation (`validateId`, `validateTitle`, `checkVersion`) | `server/store.js:9-22` | 400 / 409 / 404 |
+| 11 | anything else thrown | `:164-169` | 500 "Document storage is unavailable." + `logger` |
 
-originAllowed returns true when no Origin header exists or when its value is in the configured set. Disallowed origins receive a 403 JSON response before ordinary route handling. Allowed requests with an Origin header receive Access-Control-Allow-Origin and Vary headers. OPTIONS returns 204 after these checks without entering document dispatch.
+Notes:
 
-This is a browser-origin policy, not authenticated ownership. A non-browser client can omit Origin. A proposal that adds accounts needs a principal and document membership policy for both HTTP and WebSocket paths. Merely expanding the allowlist or hiding room names would not establish that boundary.
+- The body is decoded **after** all chunks are concatenated, so a UTF-8 character split across chunks survives (test `UTF-8 titles survive request chunks split inside a character`).
+- The allowed-keys check does not require any key. `POST {}` passes gate 9 and fails at `validateId(undefined)` → 400.
+- `POST` with only `id` uses the id as the title (`:135`).
+- `server.requestTimeout = 15_000` (`:171`) is Node's limit for receiving the request; it does not interrupt synchronous store work.
+- Unexpected errors never echo internals to the client; the detail goes only to `logger`.
 
-Rejection-order tests should retain this first stage. A malformed body sent with a disallowed origin exercises origin rejection, not JSON parsing. An OPTIONS request with an allowed origin exercises preflight behavior, not document creation. Use separate fixtures to isolate the later boundaries.
+## Exercises
 
-## URL decoding is its own failure point
+**BW-08A — rejection ladder.** *Goal:* start from one `POST /api/documents` that has a disallowed `Origin`, a 20 KB body, `Content-Type: text/plain`, invalid JSON, and an extra key. Remove one defect at a time and record each status.
+*Check:* 403 → 413 → 415 → 400 (malformed) → 400 (unexpected fields) → 201. With the server running locally, you can confirm each step with `curl.exe -i` against `http://127.0.0.1:1234/api/documents`.
 
-The handler builds a URL against a local base and decodes its pathname. Failure becomes a DocumentError with status 400. Document item routes then match a single path segment and validate its id. A decoded slash can affect whether the path matches the single-segment route at all. A test should record the raw URL and decoded path rather than assuming every unusual id string reaches validateId.
-
-The store also validates ids, providing a boundary for direct callers. HTTP tests and store tests therefore overlap without being interchangeable. A direct validateId test can establish the regular expression behavior; a real request establishes how URL parsing and route matching deliver or reject that value.
-
-Unknown routes return 404. The adapter does not automatically turn every unsupported method on a known-looking path into 405. A client error table should follow the actual dispatch result rather than importing a generic REST convention.
-
-## The body collector counts bytes
-
-The body function accumulates chunks and counts their byte lengths. Once the count exceeds sixteen kibibytes, it records oversized and stops retaining additional chunks, but it waits for end before rejecting. This bounds accumulated body storage on that path; it does not immediately destroy the request stream at the first excessive byte.
-
-After end, oversized takes precedence. Next the content type must begin with application/json after lowercasing. Then buffered bytes are decoded together as UTF-8 and parsed as JSON. Buffering the bytes before decoding helps preserve multibyte characters split across incoming chunks. The existing [server tests](../../server/test/documents.test.js) include a title split inside a UTF-8 character, which is a useful adapter-specific case.
-
-The content-type check is a prefix check, not a full media-type parser. Describe it exactly when characterizing current behavior. A future stricter parser would need compatibility tests for parameters and malformed similar strings. The word JSON in an error message does not establish that every standards edge case is handled by the same branch.
-
-## Allowed keys are not complete field validation
-
-After parsing, the body must be a truthy non-array object and every own enumerable key must appear in the operation's allowed list. Create allows id and title; rename allows title and version; delete allows version. Missing allowed fields are not rejected by this key-list test itself. The store subsequently validates their values or default behavior.
-
-For example, create supplies input.title ?? input.id. A missing title therefore uses id, while a supplied blank title reaches validateTitle and fails. Rename passes title and version directly to the store. An empty object can pass the envelope's allowed-key test but then fail a required value check. A clear source trace identifies both layers.
-
-Unexpected extra keys reject even when all required values are otherwise valid. This is useful for catching mistaken client contracts, but a future evolution strategy must decide how new optional fields are introduced. Strict envelopes and backward compatibility can coexist if versions or coordinated clients are planned explicitly; adding fields without considering old servers can break requests.
-
-## Known and unexpected errors differ
-
-DocumentError carries an intended status and message. The HTTP catch returns those directly. Other errors are logged through the injected logger and mapped to status 500 with generic storage-unavailable text. A filesystem path or internal stack trace is not copied into the ordinary unexpected-error response by this branch.
-
-Direct store invocation instead observes a thrown error object. A test named returns 500 should exercise the HTTP adapter, not merely assert that persist throws. Conversely, a route test using a fake store can establish translation but not the actual filesystem failure behavior. The evidence ledger should name each executed boundary.
-
-The request timeout is set to fifteen seconds. That configuration does not prove every operation is preemptively canceled at fifteen seconds; synchronous filesystem work has its own execution behavior. A timeout property and a cancellation guarantee are different claims. A later resource-budget module can investigate the real host behavior without guessing from a single assignment.
-
-## Worked rejection ladder
-
-Start with a create request carrying a disallowed origin, oversized body, wrong media type, malformed JSON, and unexpected keys. Only origin rejection is observed first. Fix origin, and the oversized body determines the next rejection after body completion. Reduce size, fix media type, repair JSON, then remove unexpected keys. Only then can id/title validation and persistence become the meaningful test boundary.
-
-This ladder teaches fixture control. A large invalid request is not a comprehensive test just because it contains many bad properties. It can hide unexecuted guards. Keep one combined precedence scenario and several small isolated cases.
-
-**BW-08A, eight points:** Build the rejection ladder with raw request, first rejecting component, status category, and whether the store is invoked. Include OPTIONS and an unsupported method separately.
-
-**BW-08B, six points:** Explain the UTF-8 split-chunk test and the difference between byte count, decoded title length, and stored-state size. Design one fixture for each boundary.
-
-**BW-08C, six points:** Compare direct store errors, known HTTP errors, and unexpected HTTP errors. Propose a structured client error contract while retaining generic handling of internal storage details.
-
-Review with [the protocol and restart guide](review-04-protocol-and-restart.md), then continue to [startup recovery](09-startup-corruption-and-recovery-ownership.md).
+**BW-08B — three "sizes" (needs install).** *Goal:* tell apart the 16 KiB body cap, the 100-character title rule, and the 8 MiB state cap.
+*Check:* point to the tests that exercise each: `metadata request size and origin rules are enforced` (20 000-char title → 413 from the body cap, not the title rule), `validation rejects traversal blank titles…` (blank title → 400), and `oversized and invalid Yjs updates preserve stored state` (`maxStateBytes: 100` → 413). Then say which rule a 101-character title within a small body hits (`validateTitle`, `server/store.js:15`).

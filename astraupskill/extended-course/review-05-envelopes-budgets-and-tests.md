@@ -1,51 +1,32 @@
-# Review 05. Envelopes, budgets, and test claims
+# Review 05 — chapters 10-12
 
-## BW-10A: upgrade rejection is not a close frame
+## BW-10A
 
-Unknown or deleted room fails before upgrade through store.require. A connected text frame closes 1003. Sync-step-one responds from accepted state without applying a write. Changed updates reach persistence and broadcast; unchanged updates return false and skip that branch. Unknown subtype rejects through the caught policy path. Award four points for phase distinctions and four for outcomes.
+| Input | Outcome |
+| --- | --- |
+| upgrade to a deleted id | `HTTP/1.1 404 Rejected`; no WebSocket |
+| text frame | close 1003 |
+| sync step 1 | step 2 reply; socket stays open; nothing written |
+| changing update | persisted, then broadcast to all sockets in the room |
+| non-changing update | `applyUpdate` returns `false`; no write, no broadcast |
+| type 0, subtype 9 | close 1008 |
 
-Use spaces when writing close-code labels in your own report, and name the component that emits them. An HTTP status observed during handshake and a WebSocket close code observed afterward are different protocol artifacts.
+## BW-10B
 
-## BW-10B: the flag identifies attempted update scope
+A good comment: "Type 3 (`server/index.js:268-279`) does not reject trailing bytes, unlike type 0 (`:206`) and type 1 (`:226`, `:256`). Suggest `if (decoding.hasContent(decoder)) throw new DocumentError(400, 'Unexpected message data.');` and a test that sends `[3, 0]` and expects close 1008. Low risk — the branch only reads awareness — but it makes the parser's rules uniform." It should not claim a vulnerability.
 
-Malformed parsing before acceptingUpdate follows the 1008 branch. Oversized state is a DocumentError and also follows 1008. Unexpected persistence failure during the flagged update path follows 1011 and logging. A failure after possible acceptance can still close without proving the file was unchanged. Award three points for classification and three for uncertainty.
+## BW-11A
 
-The client needs acceptance evidence beyond closure if it must distinguish committed-but-unconfirmed from rejected. A generic reconnect message cannot supply that evidence by itself.
+The four unbounded quantities named in chapter 11: number of documents, sockets per room, total connections, and per-peer send buffer. Messages per second is a fifth.
 
-## BW-10C: trailing-data policy is branch-specific
+## BW-11B rubric
 
-Sync and awareness-update branches explicitly reject leftover data. The visible awareness-query branch lacks the same check. A characterization fixture should isolate that difference before a proposed uniform-envelope policy is implemented. Award three points for current behavior and three for a bounded proposal, without claiming an unobserved exploit.
+Fresh `DATA_DIR`; at least three state sizes × two peer counts; warm-up runs discarded; correctness asserted after each run (final text on every peer and in the file); median plus a tail percentile only with enough samples; Node version and machine recorded; conclusion limited to "on this machine".
 
-## BW-11A: limits have units
+## BW-12A
 
-HTTP body is received bytes; WebSocket maxPayload is frame/message payload handling; store budget is encoded resulting state; import budget is source file bytes; title validation uses trimmed JavaScript string length. None alone bounds total documents, update rate, peer count, or all CPU work. Award five points for units and three for non-guarantees.
+If a buggy server dropped B's insert for everyone, both peers would show `'A'`. The equality assertion passes; the `length === 2` condition never becomes true, so `until` fails at its 5 s deadline.
 
-A chart comparing these values should label units and representations. A smaller raw file does not necessarily imply proportionally smaller collaborative state after a long edit history.
+## BW-12B
 
-## BW-11B: one character can cause whole-state work
-
-The current method clones accepted state into a candidate, applies the update, encodes and compares state, serializes and replaces the file, applies to live state, then broadcasts. A proposed log or async repository must preserve rejection-before-live acceptance, recovery, metadata interaction, and ordering across operations. Award three points for the cost path and three for invariants.
-
-Do not count an optimization as successful if it omits persistence or loses a peer update. Timing and correctness observations belong in the same experiment ledger.
-
-## BW-11C: separate workloads
-
-Use distinct cases for encoded-state size, peers per room, and awareness churn. Hold unrelated variables stable and keep synthetic fixtures bounded. Assert convergence, content preservation, and room isolation alongside timing. A local run does not establish production capacity on other hardware or under hostile traffic. Award three points for design and three for honest limits.
-
-## BW-12A: evidence names its substitutes
-
-A store-only case observes method results and files. An injected persist failure uses a substitute at the storage seam while retaining real update orchestration. A real-provider case includes encoding, sockets, and server handling. A browser case adds component wiring and visible interaction. Award four points for three coherent rows and four for assertions/cleanup scope.
-
-The fresh server fixture directory and the Playwright configured data directory have different ownership mechanisms. Read them rather than treating every test path as disposable by name alone.
-
-## BW-12B: agreement can hide shared loss
-
-A mutation that broadcasts an empty or partial shared result can make peers agree while losing an edit. Checking both supplied tokens catches that. A mutation broadcasting every accepted update to all rooms can preserve intended-room convergence while leaking content; a separate-room unchanged assertion catches it. Award three points per counterexample and independent assertion.
-
-These are test-design proposals, not changes made to the application. Use owned copies for future mutation experiments and retain the original source.
-
-## BW-12C: report stages honestly
-
-Record intended command, working directory, dependency state, stage reached, discovered/passed/failed/skipped counts, exit status, and artifact. If server tests stop the chained script, later lint/build/browser stages are not run, not passed. The educational model has its own five-test receipt and proves no application I/O. Award three points for stage distinctions and three for separate scope.
-
-These nine exercises add one hundred eighty possible points. Return to [the course route](README.md) with a protocol ledger, a budget table, and an evidence report another engineer can audit.
+Expected failures are listed in the chapter. The general lesson: a mutation that a test should catch but doesn't is a gap in the suite; a mutation that hangs instead of failing points at a missing timeout.

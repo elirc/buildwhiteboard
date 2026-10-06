@@ -1,49 +1,26 @@
 # 01. Separate content, metadata, and presence
 
-BuildWhiteboard looks like one editing surface, but its state follows three different protocols. Markdown content is collaborative Yjs state. Document title and deletion use HTTP commands with a metadata version. Presence uses awareness messages associated with connected clients. A sound investigation begins by separating these lifetimes before reasoning about a button labeled Live.
+One screen shows three kinds of state with three different owners and lifetimes. Mixing them up is the root of most wrong designs in this app (for example "delete the document when the last person leaves").
 
-Read [server/store.js](../../server/store.js), [server/index.js](../../server/index.js), and [client/src/App.tsx](../../client/src/App.tsx). Keep a worksheet with one row per state category. Record its identity, owner, transport, persistence boundary, and cleanup rule. A screen containing all three categories does not make them one transaction.
+| State | Identity | Changed by | Stored? | Gone when |
+| --- | --- | --- | --- | --- |
+| Metadata (title, version, deleted) | document id | HTTP `POST`/`PATCH`/`DELETE` (`server/index.js:128-162`) | yes, in `<id>.json` | never; deletion leaves a tombstone |
+| Content (Markdown) | document id + Yjs item ids | WebSocket sync/update (`server/index.js:203-221`) | yes, base64 Yjs state in the same file (`server/store.js:100`) | never; tombstone stores an empty state (`server/store.js:86`) |
+| Presence (name, colour) | awareness client id, owned by a socket | WebSocket awareness (`server/index.js:222-267`) | no | the socket closes (`server/index.js:290-299`) |
+| Remembered room | browser | `localStorage` `collab-room` (`client/src/App.tsx:22-29`, `:115-119`) | in the browser only | the user clears storage |
 
-## A document id joins the paths
+## Facts to anchor on
 
-The document id is validated as one to sixty-four characters: the first is a letter or number, and subsequent characters may also include underscore or hyphen. The store uses the validated id to name a JSON record. The HTTP routes identify the same document through their path, and the WebSocket upgrade uses the path after its leading slash as a room id.
+- **The id is a locator, not a permission.** `validateId` (`server/store.js:9-13`) restricts characters so it is safe as a filename. Nothing checks who is asking; requests without an `Origin` header are always allowed (`server/index.js:82`).
+- **`version` counts metadata changes only.** `rename` and `delete` increment it (`server/store.js:79`, `:86`); `applyUpdate` does not (`:100`). Version 3 is not "the third edit".
+- **`characters` is computed, not stored.** `metadata()` reads the live Y.Text length (`server/store.js:52`) — UTF-16 code units of the current text.
+- **Create is create-or-open.** An existing active id returns `created: false` and its stored title, ignoring the requested title (`server/store.js:69`); the route maps that to 200 vs 201 (`server/index.js:137`).
+- **An empty room is not a deleted document.** When the last socket closes, the room object is dropped (`server/index.js:295-298`); the stored record is untouched.
 
-The id is a locator, not a secret or a permission. The inspected server checks allowed browser origins but permits requests with no Origin header. It has no authenticated user membership model in these paths. A caller knowing an id is not required to prove document ownership. An authorization course extension must acknowledge that starting point rather than treating an opaque-looking name as protection.
+## Exercises
 
-The client remembers a valid room id in localStorage. That remembered value is a convenience for reopening a room, not the document contents themselves. Failure to read browser storage falls back to welcome. Failure to write it does not stop the current session. Distinguish browser preference persistence from server document persistence in your worksheet.
+**BW-01A — timeline.** *Goal:* predict which state changes. Two tabs open room `cedar` (title "Planning", version 1, two presence entries). Tab A types; tab B renames with version 1; tab A disconnects. For each step write the new title, version, text, presence list, and whether `cedar.json` was rewritten.
+*Check:* your table shows `cedar.json` rewritten at the type step and the rename step (each calls `persist`), the version going 1 → 2 only at the rename, and presence dropping to one entry at disconnect with the file unchanged. Confirm each against the cited lines.
 
-## Metadata has a conditional command model
-
-A record contains id, title, version, createdAt, updatedAt, deleted, and encoded Yjs update. Rename requires the expected metadata version and increments it on acceptance. Delete also checks and increments the metadata version. Content updates change encoded state and updatedAt but do not increment that version in the inspected applyUpdate method.
-
-This means version three is not necessarily the third accepted text edit. Treating it as a universal content revision would give false acknowledgment semantics. The character count is derived from the live Y.Text named markdown-content when metadata is produced. It is another observation, not an independently stored editing sequence.
-
-Create is also special: creating an already-active id returns the existing document with created false. It does not rename that document using the supplied title. The HTTP adapter chooses 201 for a new record and 200 for an existing one. A repeated Join operation can therefore be a create-or-open command without silently resetting the title.
-
-## Content uses update reconciliation
-
-The client owns a Y.Doc and a WebsocketProvider for its current room. Local textarea changes are translated into Y.Text operations inside a transaction. Observing that Y.Text updates React display for local and remote changes. The server does not receive an ordinary whole-string PUT for every keystroke; it receives protocol messages carrying collaborative updates.
-
-The server validates and applies an incoming update to a candidate document before publishing acceptance to live state. The later chapters examine that order. For now, notice that client content can already include an edit while server acceptance is still pending or fails. A visible local character is not evidence that the server stored it. This distinction is common to optimistic interfaces, even when the merge protocol handles concurrent editing well.
-
-The client marks Live after provider synchronization. Its own UI explicitly says Live is not a per-edit disk-save receipt. Preserve that wording in your mental model. A sync event can establish something useful about connection state while remaining insufficient to acknowledge a later local edit's persistence.
-
-## Presence expires with connection lifecycle
-
-The server's room object has sockets, an Awareness instance, and an owners map. Presence includes display name and color. The server validates profile shape and tracks which socket controls a client id for genuinely new state. On close it removes controlled awareness states; when a room has no sockets, it destroys the awareness instance and removes the room entry.
-
-This lifecycle is different from document deletion. An empty room can disappear from the active rooms map while its document remains stored. A disconnected person can disappear while their accepted text remains. Conversely, deleting a document persists a tombstone and closes connected clients. Conflating these events produces poor recovery designs, such as deleting content when the last collaborator leaves.
-
-## Work a three-column timeline
-
-Two people open room cedar. They see title Planning, metadata version one, empty text, and two presence entries. One edits the text; the other renames the title using version one. Then the first disconnects. Predict which categories change at each step. The rename can advance metadata version to two; the content update can change text and updatedAt without advancing that version; disconnect removes presence without deleting the document.
-
-Do not assume exact timestamps or text order from this verbal schedule. Use symbolic times and distinguish causal order from concurrent events. The purpose is to identify authorities, not to infer a total chronology from a user interface.
-
-**BW-01A, eight points:** Produce the state-category worksheet and the three-column timeline. Explain why document version and presence client id cannot serve as a universal durable edit receipt.
-
-**BW-01B, six points:** Compare first create, repeated create, last-client disconnect, and deletion. Record HTTP or lifecycle outcome, retained title, stored record, and room map behavior.
-
-**BW-01C, six points:** Explain the exact guarantee supported by Live and list the additional evidence a per-edit saved indicator would require. Keep the proposed acknowledgment protocol separate from current behavior.
-
-Attempt the worksheet before reading [review one](review-01-storage-and-metadata.md). Continue with [acceptance ordering](02-persist-before-live-state.md).
+**BW-01B — four lifecycles.** *Goal:* tell create, re-create, last-leave, and delete apart. For each give the HTTP status or close code, the title afterwards, the file state, and whether `rooms` still has an entry.
+*Check:* first create → 201; repeated create → 200 with the original title; last leave → no HTTP call, file unchanged, room removed; delete → 204, sockets closed 4004, file kept with `deleted: true`, and a later create of the same id → 409 (`server/store.js:68`).

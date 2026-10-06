@@ -12,9 +12,14 @@ The same flow can be observed with PowerShell and a disposable ID:
 $base = 'http://127.0.0.1:1234'
 $doc = Invoke-RestMethod "$base/api/documents" -Method Post -ContentType 'application/json' -Body '{"id":"trace-api-01","title":"First"}'
 $renamed = Invoke-RestMethod "$base/api/documents/trace-api-01" -Method Patch -ContentType 'application/json' -Body '{"title":"Updated","version":1}'
-# A second PATCH with version 1 now conflicts; inspect the HTTP 409 response.
-Invoke-RestMethod "$base/api/documents/trace-api-01"
+$renamed.version     # 2
+# Same request again: version 1 is now stale. PowerShell throws; the body says
+# "Document metadata changed. Refresh and retry." and the status is 409.
+try { Invoke-RestMethod "$base/api/documents/trace-api-01" -Method Patch -ContentType 'application/json' -Body '{"title":"Again","version":1}' } catch { $_.Exception.Response.StatusCode.value__ }
+Invoke-RestMethod "$base/api/documents/trace-api-01"   # title Updated, version 2
 ```
+
+Expected along the way: the first POST returns 201 with `version: 1` (a second POST with the same id returns 200 and keeps the title "First"); the stale PATCH prints `409`. Send the same POST with an extra field (`{"id":"x","oops":1}`) and you get 400 "Unexpected request fields." — the allowed-key check at `server/index.js:46-52`.
 
 Use a fresh ID if it already exists or was deleted. Create-or-open does not rename an existing record, and deleted IDs are reserved. For deletion, use the current returned metadata version and only a disposable document. In the browser, first cancel the confirmation and verify the room remains live. Then confirm deletion: the other tab should show Deleted and disable editing. Rejoining the old ID should fail rather than restoring old content.
 
@@ -22,4 +27,4 @@ Try search/replace with a replacement containing `$&`. The First action should i
 
 For restart evidence, wait until another client has received an edit, stop your own server, restart it with the same learning directory, and reopen the document. The automated suite also verifies accepted state through a separate Node process. Do not kill unrelated processes or use real document files for corruption experiments.
 
-Finish by explaining what Live proves and what it does not. The server persists accepted state before broadcasting, but the UI has no per-edit disk receipt. A sender can hold an unaccepted local edit during a failed write. Read the [failure tests](../server/test/documents.test.js) before designing a misleading Saved indicator.
+Finish by writing two sentences: what **Live** proves (the provider is connected and has completed a sync, `client/src/App.tsx:137-139`) and what it does not (that any particular later keystroke was written to disk). Then read the test `failed persistence prevents update broadcast and live server mutation` and say which tab in your experiment would have shown the unsaved text if the write had failed.

@@ -1,36 +1,57 @@
-# Test the protocol boundary with real peers
+# Testing and debugging
 
-Run `npm.cmd run test:server` before browser tests. The backend suite uses Node's test runner, real HTTP requests, real `ws` sockets, standard `WebsocketProvider` clients, Yjs documents, and temporary files. It does not substitute an in-memory fake transport for collaboration. The factory lets every fixture use an ephemeral port and clean up its own clients and servers.
+## The three suites
 
-Several tests protect conventional CRUD behavior: create returns a readable Location, repeated create-or-open preserves the existing title, invalid IDs and bodies are rejected, split UTF-8 request chunks preserve a title, and competing metadata writes produce one winner. Deletion tests verify the persisted tombstone, missing-resource responses, and refusal to reuse the deleted ID.
+| Suite | Command | Cases | Needs |
+| --- | --- | --- | --- |
+| Server | `npm.cmd run test:server` (`node --test test/*.test.js` in `server/`) | 17 | `npm ci --prefix server` |
+| Browser | `npm.cmd run test:e2e` | 8 | all three installs + `npx.cmd playwright install chromium` |
+| Teaching model | `node --test astraupskill/extended-course/labs/acceptance-model.test.cjs` | 5 | nothing |
 
-The collaborative tests observe both peers. One inserts text, another receives it and appends more, and the first receives the combined result. Another inserts A and B concurrently and waits for convergence while asserting that both characters remain. A third room stays empty, proving the room identifier actually isolates protocol state. These are stronger than checking that a WebSocket opened successfully.
+`npm.cmd run verify` runs server tests, client lint, client build (`tsc -b && vite build`), then browser tests. CI (`.github/workflows/ci.yml`) runs the same on Node 24.
 
-Failure tests inspect the state on each side of the boundary. When persistence fails, the writer's connection closes, the other client's text stays unchanged, and server memory and file bytes retain the previous state. Oversized or invalid updates are rejected before live mutation. A separate-process startup test loads previously accepted content through the actual entrypoint, so persistence is not inferred from rereading the same object.
+## How the server fixture works
 
-For a presence failure, inspect the client IDs, clocks, states, and connection ownership map together. A standard provider can relay a peer's update. An identical or stale relay should not become a new ownership claim. The first presence test failed during implementation because this distinction was missing. Avoid debugging by simply disabling all validation: preserve the real protocol behavior and the ownership boundary.
+`fixture` (`server/test/documents.test.js:20-45`) creates a fresh `mkdtemp` directory, starts a server on port 0 with a silent logger, and gives the test `api()` (fetch to `/api/documents…`) and `connect()` (a real `WebsocketProvider` using the `ws` package, waits until `synced`). In `finally` it closes every client and server and deletes the directory — after asserting the path really is a `whiteboard-test-*` folder under the OS temp dir. `start()` can be called again on the same directory to simulate a restart.
 
-For a UI failure, check the connection status before typing. Editing is disabled while the new room synchronizes. Inspect the current room, session generation, Y.Text value, and React textarea value. Room cleanup must destroy the previous provider and document, and an asynchronous import must still belong to the same live session before it replaces content.
+## What the 17 server tests cover
 
-Run `npx.cmd playwright install chromium`, then `npm.cmd run test:e2e`. The configuration starts loopback services on separate test ports and refuses to reuse an unrelated existing server. Test data uses `.test-data` by default; `WHITEBOARD_E2E_DATA_DIR` can point to a disposable directory. Delivery verification supplies a temporary directory explicitly. Browser traces and screenshots are retained for failures, with desktop/narrow evidence captured by the scenarios.
+| Area | Tests (by name) |
+| --- | --- |
+| Create/open | `create returns a readable Location and repeated join preserves title` |
+| Input validation | `validation rejects traversal blank titles malformed JSON and unexpected fields`; `metadata request size and origin rules are enforced` (415, 413, 403, 200); `UTF-8 titles survive request chunks split inside a character` |
+| Versions | `competing metadata updates have one winner and stale delete conflicts` |
+| Tombstones | `deletion persists a tombstone and its ID cannot be recreated`; `deleting an active room closes clients and refuses their reconnection` (4004, then 404 on upgrade) |
+| Metadata write failure | `failed metadata write preserves version title and saved bytes` (stubbed `persist`); `real rename failure leaves disk record intact and cleans temporary file` (a directory squats on `notes.json`) |
+| Sync | `two real WebSocket clients sync bidirectionally and isolate another room`; `simultaneous Yjs inserts converge without losing either edit` |
+| Content write failure | `failed persistence prevents update broadcast and live server mutation` (1011, peer unchanged, bytes unchanged) |
+| Limits | `oversized and invalid Yjs updates preserve stored state` (413, 400, `maxStateBytes: 100`) |
+| Restart | `accepted collaborative state survives server recreation`; `corrupt stored JSON stops startup without rewriting the file`; `production entrypoint loads accepted state in a separate process` |
+| Presence | `presence is removed after a client disconnects` |
 
-Finally, run `npm.cmd run verify` to combine backend tests, lint, TypeScript/build, and browser checks. Passing a build does not prove synchronization, and passing a synchronization test does not prove authenticated access or power-loss durability. Use the [verification record](VERIFICATION.md) to keep the executed scope distinct from the [future exercises](05-PRACTICE.md).
-
-## What "observe both peers" looks like
-
-These are the two collaborative tests described below, from `server/test/documents.test.js:92`. They drive real `WebsocketProvider` clients and assert on the *other* peer's text, which is what makes them stronger than checking that a socket opened.
+The convergence tests assert on the **other** peer's text, and the isolation test checks that a third room stays empty — stronger than "a socket opened":
 
 ```js
-test('two real WebSocket clients sync bidirectionally and isolate another room', () => fixture(async ({ api, connect }) => {
-  await api('', 'POST', { id: 'notes' }); await api('', 'POST', { id: 'separate' });
-  const a = await connect('notes', 'Alice'); const b = await connect('notes', 'Bob'); const separate = await connect('separate');
-  a.text.insert(0, 'Hello'); await until(() => b.text.toString() === 'Hello');
-  b.text.insert(5, ' world'); await until(() => a.text.toString() === 'Hello world'); assert.equal(separate.text.toString(), '');
-}));
-test('simultaneous Yjs inserts converge without losing either edit', () => fixture(async ({ api, connect }) => {
-  await api('', 'POST', { id: 'notes' }); const a = await connect('notes'); const b = await connect('notes');
-  a.text.insert(0, 'A'); b.text.insert(0, 'B');
-  await until(() => a.text.length === 2 && a.text.toString() === b.text.toString()); assert.deepEqual([...a.text.toString()].sort(), ['A', 'B']);
-}));
+a.text.insert(0, 'Hello'); await until(() => b.text.toString() === 'Hello');
+b.text.insert(5, ' world'); await until(() => a.text.toString() === 'Hello world'); assert.equal(separate.text.toString(), '');
 ```
 
+## What is not covered
+
+- No test sends a hand-built WebSocket frame, so the 1003 (text frame), trailing-data, and >10-presence-entries branches in `index.js:194-196`, `:206-207`, `:226-227` are untested.
+- No test exercises the presence ownership rejection (`:252-253`) — only that presence appears and disappears.
+- No client unit tests; `replaceText` and `importFile`'s session check are covered only through the browser.
+- Nothing measures performance or concurrency across processes.
+
+## Debugging by boundary
+
+| Symptom | Look at | Likely cause |
+| --- | --- | --- |
+| Browser stuck on "Connecting" / "Unavailable" | Network tab: `POST /api/documents` | server not running, wrong `VITE_SYNC_URL`, or 403 because the page's origin is not in `ALLOWED_ORIGINS` |
+| "Reconnecting" loop | server log, WebSocket close code | 1008 = rejected message (bad presence profile, unknown type); 1011 = persistence failed (look for "Collaboration update failed" in the server log) |
+| Edit visible locally but not in the other tab | close code 1011 on the sender | disk write failed; the peer and server never applied it |
+| Rename shows "Document metadata changed. Refresh and retry." | `PATCH` response 409 | someone renamed or deleted first; the client already reloaded the version |
+| Server refuses to start: "Stored documents could not be loaded" | the message names the reason | one invalid `.json` in the data dir; it was not modified — fix or move that file |
+| Presence user disconnected unexpectedly | close 1008 | the reason sent is always the generic "Invalid or unavailable document" (`index.js:284-287`); the specific `DocumentError` text (for example "Presence ID belongs to another connection") is not sent or logged, so add a temporary log in the `catch` to see it |
+
+Use a dedicated `DATA_DIR` for any failure experiment, never `server/data`.

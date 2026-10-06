@@ -1,26 +1,71 @@
-# Worked changes: restore startup, then make persistence authoritative
+# Worked changes
 
-The first reproduction was simply starting `server/index.js`. Node reported that `require` was undefined because the package declares `type: module`. Changing a file extension alone would not have completed the repair: the old code also depended on an internal server-helper import that the installed `y-websocket` client package did not expose. The delivered entrypoint uses explicit ES-module imports and the installed sync/awareness protocol APIs.
+The repo's history starts after these changes, so there is no "before" file to diff. The before-state below comes from the delivery record and the comments left in the code; the after-state is the current source.
 
-The server factory separates construction from listening. Tests can import it, choose an ephemeral port, provide a temporary data directory, and close the exact resources they created. Running the file directly still starts the application. This small separation is useful in CRUD services because an import should not unexpectedly launch a production listener or touch a user's dataset.
+## Change 1 — a server that starts, and a factory that tests can own
 
-The persistence change establishes a specific order of operations:
+**Before.** `node server/index.js` failed immediately: `require` is not defined in a package with `"type": "module"`, and the code imported a server helper path the installed `y-websocket` no longer exports.
 
-```text
-decode incoming collaborative update
-copy current Yjs state into a candidate document
-apply and validate the candidate update
-encode and persist the candidate record
-apply the update to the live server document
-broadcast the accepted update to connected peers
+**After.** Explicit ESM imports of `ws`, `lib0/encoding`, `lib0/decoding`, `y-protocols/sync`, and `y-protocols/awareness` (`server/index.js:1-9`), and the server is built by `createCollaborationServer(options)` (`:70`). The entrypoint block at `:340-354` only runs when the file is executed directly, reads `HOST`, `PORT`, `DATA_DIR`, `ALLOWED_ORIGINS`, and wires SIGINT/SIGTERM to `close()`.
+
+Why it matters: tests import the factory, pass a temporary `dataDir` and a silent `logger`, and call `listen(0)`. Nothing a test does can bind port 1234 or touch `server/data`. The last server test (`production entrypoint loads accepted state in a separate process`) still covers the real entrypoint by spawning `node index.js` with `PORT=0` and reading its stdout.
+
+## Change 2 — content is persisted before anyone else sees it
+
+```js
+// server/store.js:90-107
+applyUpdate(id, update) {
+  const entry = this.require(id);
+  const candidate = new Y.Doc();
+  try {
+    Y.applyUpdate(candidate, Y.encodeStateAsUpdate(entry.doc));
+    try { Y.applyUpdate(candidate, update); } catch { throw new DocumentError(400, 'Invalid collaborative update.'); }
+    const encoded = Y.encodeStateAsUpdate(candidate);
+    if (encoded.length > this.maxStateBytes) throw new DocumentError(413, 'Document state exceeds its size limit.');
+    const previous = Buffer.from(Y.encodeStateAsUpdate(entry.doc));
+    if (previous.equals(Buffer.from(encoded))) return false;
+    const record = { ...entry.record, update: Buffer.from(encoded).toString('base64'), updatedAt: new Date().toISOString() };
+    // Disk acceptance precedes live state mutation and broadcast by the server.
+    this.persist(record);
+    Y.applyUpdate(entry.doc, update);
+    entry.record = record;
+    return true;
+  } finally { candidate.destroy(); }
+}
 ```
 
-The failed-persistence test deliberately throws from the write boundary. The sender's local document already contains its attempted edit, but the server's live document, another client, and the saved bytes remain unchanged. This is more meaningful than asserting only that an exception occurred. A second test forces a real rename failure by placing a nonempty directory at the destination path inside a temporary fixture, then verifies preservation and cleanup.
+| Piece | Reason |
+| --- | --- |
+| candidate `Y.Doc` | validation and size check happen on a copy; the live doc is never half-updated |
+| inner `try` → `DocumentError(400)` | a malformed update is the client's fault (close 1008), not a storage failure (1011) |
+| size check on the **encoded result** | bounds stored state (default 8 MiB, `store.js:25`); the 1 MiB `maxPayload` on the socket (`index.js:172`) bounds a single message — different limits |
+| `return false` when bytes are equal | the server skips both the write and the broadcast for no-op updates (e.g. a resent step 2) |
+| `persist` before `Y.applyUpdate(entry.doc, …)` | if the write throws, live state and peers are untouched |
+| `finally { candidate.destroy() }` | releases the scratch doc on every path |
 
-Metadata gets an ordinary optimistic-concurrency contract. Rename and delete require the version returned by a metadata read. The store checks the expected value before writing, and increments the metadata version after accepted changes. Two concurrent rename requests using the same version produce one 200 response and one 409 response. Collaborative content edits use Yjs instead of incrementing this metadata version for every keystroke.
+The WebSocket handler completes the contract by broadcasting only on `true` (`index.js:217-220`) and by tagging the update path with `acceptingUpdate` so that a non-`DocumentError` there closes with 1011 instead of 1008 (`:216`, `:282-287`).
 
-Deletion persists a tombstone before closing active room connections. Reads and joins then reject the deleted ID. This prevents stale clients from recreating the room after reconnecting. The file keeps lifecycle metadata with an empty persisted Yjs state; active in-memory objects are released through normal server shutdown/room cleanup rather than being treated as a user-visible restore feature.
+## Change 3 — presence echoes stop disconnecting people
 
-A real integration test exposed another subtle defect during implementation: standard providers forward received awareness updates. Rejecting every update mentioning another connection's client ID disconnected legitimate peers. The server now ignores older or already-known state before evaluating ownership of a genuinely new state. Presence appears in both clients and disappears after disconnection in the passing test.
+The first version rejected any awareness entry whose client id was owned by another socket. Standard providers relay presence they receive, so ordinary clients were disconnected for echoing a peer — the presence integration test failed. The fix (`index.js:242-251`) drops stale or identical entries **before** the ownership check:
 
-On the client, one controlled textarea path replaces the old combination of a native input listener, React onChange, and a timer guard. The old guard could skip a real input event while a remote update flag was still set. The current handler applies a bounded text difference in one Yjs transaction, and the observer updates React state. This does not solve every cursor or IME interaction; those remain explicit exercises. Read the [tests](../server/test/documents.test.js) and [browser scenarios](../tests/collaboration.spec.ts) to see which outcomes are actually verified.
+```js
+const knownClock = room.awareness.meta.get(clientId)?.clock;
+const knownState = room.awareness.getStates().get(clientId) ?? null;
+if (
+  knownClock !== undefined &&
+  (clock < knownClock ||
+    (clock === knownClock && (state !== null || knownState === null)))
+)
+  continue;
+if (room.owners.has(clientId) && room.owners.get(clientId) !== socket)
+  throw new DocumentError(400, 'Presence ID belongs to another connection.');
+```
+
+Note the one equal-clock case that is *not* skipped: an incoming `null` (removal) when the server still holds a non-null state. That reaches the ownership check, so only the owner can remove its own presence.
+
+## Change 4 — one input path in the client
+
+The old client combined a native `input` listener, React `onChange`, and a timer-based "remote update in progress" flag; the flag could swallow a real keystroke. Now there is one path: `onChange` → `edit` → `replaceText` (`client/src/App.tsx:48-66`, `:200-203`) applies the minimal delete/insert inside one Yjs transaction, and a single `observe` callback (`:128-131`) copies Y.Text back into React state for both local and remote changes. The textarea is disabled unless the status is `Live` and no metadata command is running (`:185`).
+
+What it still does not do: preserve the caret when a remote edit lands before it, handle IME composition specially, or compare by grapheme. See extended chapter 18.

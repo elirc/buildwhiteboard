@@ -1,53 +1,32 @@
 # 12. Tests as bounded evidence
 
-A test name is a claim that must be supported by its fixture, boundary, and assertions. BuildWhiteboard offers useful examples across store, HTTP, real WebSocket providers, browser interaction, and separate-process startup. This chapter teaches how to read those tests as evidence without rerunning every suite or assuming one layer proves all others.
+A test name is a claim. Read each test for what is real, what is substituted, and what is asserted.
 
-Open [server/test/documents.test.js](../../server/test/documents.test.js), [tests/collaboration.spec.ts](../../tests/collaboration.spec.ts), [playwright.config.ts](../../playwright.config.ts), and [package.json](../../package.json). Write an evidence ledger with scenario, real components, substitutes, observations, cleanup, and limitation.
+## Ledger of representative tests (`server/test/documents.test.js`)
 
-## The server fixture owns a temporary directory
+| Test | Real | Substituted | Key assertions | Limit |
+| --- | --- | --- | --- | --- |
+| `simultaneous Yjs inserts converge…` (`:98-102`) | HTTP, `ws`, two `WebsocketProvider`s, store, files | none | both texts equal **and** sorted chars are `['A','B']` | two clients, one char each |
+| `failed persistence prevents update broadcast…` (`:119-125`) | everything except `persist` | `app.store.persist` throws | 1011; peer text `''`; server text `''`; file bytes unchanged | injected failure, not a real disk error |
+| `real rename failure leaves disk record intact…` (`:133-139`) | real `renameSync` failure (a directory sits at the target path) | none | 500; original bytes intact; no `.tmp` left; version still 1 | one OS failure mode |
+| `production entrypoint loads accepted state…` (`:144-156`) | separate `node index.js` process with `PORT=0` | none | title and `characters: 10` read back over HTTP | graceful shutdown, not a crash |
 
-The fixture creates a fresh directory under the operating-system temporary root with a whiteboard-test prefix. It starts createCollaborationServer using that directory and port zero, allowing the operating system to choose an ephemeral port. It tracks created apps and clients so finally can close them before deletion.
+## Fixture discipline
 
-Before recursive cleanup, it resolves the temporary root and directory, computes the relative path, and asserts it is a nonempty contained path with the expected prefix. This is an ordinary ownership guard for its fresh fixture, not a hostile-filesystem security sandbox. The useful teaching point is that destructive cleanup targets a known owned directory, rather than a configurable application data path.
+`fixture` (`:20-45`) creates a fresh `mkdtemp` directory, closes every client and server in `finally`, and before `rmSync` asserts the directory is a `whiteboard-test-*` folder under the OS temp root. `until` (`:16-19`) polls every 15 ms with a 5 s deadline, so assertions about "eventually" have a bound.
 
-The fixture uses real HTTP requests and real WebsocketProvider instances with a WebSocket polyfill. Broadcast-channel behavior is disabled, so the peer synchronization observations follow the server path. A test that accidentally allowed a browser-local channel could show clients converging while bypassing the server behavior it intended to verify.
+Browser tests (`tests/collaboration.spec.ts`) use unique room ids (`Date.now()`), run with `workers: 1`, and get their own ports and data directory from `playwright.config.ts` (`reuseExistingServer: false`).
 
-## Convergence assertions need content evidence
+## What a green run does not show
 
-The simultaneous-insert test creates two clients, inserts A and B, waits until lengths and content agree, then checks that the sorted characters are A and B. This verifies agreement and preservation of both supplied edits under that schedule. Checking only equality would also pass if both clients lost the same edit or both became empty.
+Agreement-only assertions can pass when content is lost on both sides; that is why the convergence test also checks the sorted characters. No test covers multiple processes, power loss, load, or authentication.
 
-The test does not claim one universal order for concurrent inserts. It checks a property appropriate to the scenario. A future test requiring a particular order should identify the protocol rule and stable identities that determine it rather than assuming whichever result appeared once is canonical.
+## Exercises
 
-Room isolation is another independent assertion. Two clients in notes exchange edits while a client in separate remains empty. A convergence test confined to one room cannot establish isolation, because a broken server broadcasting to every room might still make the intended peers agree.
+**BW-12A — find the independent assertion.** *Goal:* explain why `assert.deepEqual([...a.text.toString()].sort(), ['A','B'])` (`:101`) is needed in addition to `a.text.toString() === b.text.toString()`.
+*Check:* you describe a broken server that drops one insert for both clients (both texts `'A'`): the equality holds, but the `a.text.length === 2` condition inside `until` never becomes true (the test fails at the 5 s deadline), and the sorted-characters assertion would fail too.
 
-## Failure injection and real adapter failure complement each other
+**BW-12B — mutation sweep (needs install).** *Goal:* see which test catches which bug. In a scratch copy, make each change below alone and run `npm.cmd run test:server`.
+*Check:* (1) delete the broadcast loop `for (const peer of room.sockets) send(peer, message);` (`server/index.js:219`) → `two real WebSocket clients sync bidirectionally…` fails after `until`'s 5 s deadline; (2) change `json(response, result.created ? 201 : 200, …)` to always 201 → `create returns a readable Location…` fails on the repeated-create status; (3) remove `checkVersion(entry.record, version)` from `rename` → `competing metadata updates have one winner…` fails.
 
-The failed-persistence test replaces app.store.persist with a function that throws. It observes close code 1011, unchanged peer text, unchanged live server text, and unchanged saved bytes. That isolates the acceptance-order contract around persistence. It does not exercise a particular filesystem errno or platform rename behavior.
-
-The real rename-failure test manipulates the owned fixture directory so the destination cannot be replaced as expected, preserves a backup, and checks that saved bytes and live metadata remain intact while temporary files are cleaned. That reaches the actual filesystem adapter. It still does not simulate power loss or every disk failure.
-
-A robust evidence report keeps both entries. Replacing one with a broader phrase such as storage tested loses the information needed to understand which boundary failed during a regression. A source change to persist may require the adapter test, while a source change to applyUpdate ordering may first be caught by the injected seam.
-
-## Browser tests verify wiring and interaction
-
-The browser suite exercises rendered editing, presence, formatting, literal replacement, deletion confirmation, room switching, metadata conflict review, and import. These tests can establish that user actions reach the intended component path and that visible feedback matches controlled outcomes. They do not automatically establish accessibility for every assistive technology or correctness under every network condition.
-
-Playwright configuration starts separate API and client processes on loopback addresses. reuseExistingServer is false, so it refuses to silently attach to an unrelated server. It uses one worker and disables full parallelism. Those choices help isolate a small integration environment, but they do not turn the suite into a load test.
-
-The default data directory is .test-data unless an environment override is supplied. That is a configured test location, not a freshly generated directory for every test by this configuration alone. Before executing a suite, inspect its fixture cleanup and intended data ownership. Never assume a directory named test can be deleted indiscriminately without checking its resolved target and contents.
-
-## A command's exit status is not the whole receipt
-
-The root verify script chains server tests, lint, build, and browser tests. A failure in an early stage can prevent later stages from running. A report should name the stage reached, test counts where available, exit status, and output artifact. A successful documentation link scan should be recorded separately from runtime behavior.
-
-This course's own acceptance-model checks are narrower still: they run Node's built-in test runner against a pure educational model with no application imports or I/O. Their five passes establish model transitions only. They should never be added to an application test count without a clear category label.
-
-## Independent practice
-
-**BW-12A, eight points:** Select three existing tests at different boundaries and fill the evidence ledger. Include real collaborators, substitutes, assertions, and cleanup scope.
-
-**BW-12B, six points:** Propose a mutation that passes agreement-only convergence checks but fails content-preservation or room-isolation assertions. Explain why your added assertion is independent.
-
-**BW-12C, six points:** Write a run-report template for the verify chain and a separate entry for the educational model. Distinguish not run, failed before execution, skipped, and passed cases without inventing counts.
-
-Review in [the separate guide](review-05-envelopes-budgets-and-tests.md), then return to [the route](README.md) for later independent feature work.
+Avoid mutations that make a test wait on an event that never comes without an `until` deadline (for example removing the 4004 close): `node --test` has no default per-test timeout, so the run hangs instead of failing.

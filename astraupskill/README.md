@@ -1,52 +1,57 @@
 # Collaborative documents: CRUD metadata meets real-time editing
 
-This course uses the actual React, TypeScript, Node, WebSocket, and Yjs implementation in this folder. You will manage document identity and titles through HTTP while editing document content through a collaborative protocol. These are two different consistency problems, and the project makes that distinction visible instead of calling every update a generic save.
+This course reads the actual code in this repo: a Node HTTP + WebSocket server (`server/index.js`, 354 lines), a file-backed document store (`server/store.js`, 117 lines), and one React component (`client/src/App.tsx`, 488 lines). Each document has two kinds of state with two different consistency rules:
 
-The starting source did not match its README and tests. The server used CommonJS `require` inside an ES-module package and imported a server helper path that the installed client library no longer exposed. The React app had a single fixed room, while the tests expected room selection, presence, tools, and document management. The delivered work implements those paths and adds explicit metadata CRUD, persistence, validation, and failure tests.
+- **metadata** (title, version, deleted flag) changes through HTTP commands guarded by an expected version → a stale write gets 409;
+- **content** (Markdown text) changes through Yjs updates over a WebSocket → concurrent edits merge.
 
-## Prerequisites and glossary
+Presence (who is here) is a third, temporary kind that is never stored.
 
-**Prerequisites:** React hooks with TypeScript; HTTP verbs and what a 409 means; Node ESM and how a WebSocket differs from a request. The `grokbuildmultitenantproject` course here is a natural predecessor for version conflicts.
+## How the repo got here
 
-| term | meaning | where in this project |
+According to the delivery record (the repo history starts after the repair), the original server used CommonJS `require` inside a `"type": "module"` package and imported a `y-websocket` server helper that the installed package no longer exports, so `node server/index.js` failed at startup. The client had one fixed room. The current code replaces both: explicit ESM imports of `y-protocols`/`lib0`, room selection, metadata CRUD with versions, persistence before broadcast, and the tests described in [04](04-TESTING-AND-DEBUGGING.md).
+
+## Glossary
+
+| Term | Meaning | Where |
 | --- | --- | --- |
-| metadata version | the integer guarding title and delete; a mismatch is a 409 | `checkVersion` in `server/store.js` |
-| conditional rename | a title change applied only when the caller's version matches | `rename(id, title, version)` in `server/store.js` |
-| tombstone | the deleted-but-reserved record stopping an old client from recreating an ID | the `deleted: true` record from `delete(id, version)` in `server/store.js` |
-| room | the per-document object holding sockets, the Yjs doc and awareness | `roomFor(id)` in `server/index.js` |
-| Yjs update | a binary patch of content, merged rather than replaced | `applyUpdate(id, update)` in `server/store.js` |
-| sync step 1 / state vector | the joining client's summary of what it already has | `sync.writeSyncStep1` in `server/index.js` |
-| sync step 2 | the server's reply carrying what that client is missing | `sync.writeSyncStep2` in `server/index.js` |
-| durable acceptance | content is persisted before broadcast, so Live is not a receipt | the `if (store.applyUpdate(id, payload))` guard in `server/index.js` |
-| awareness / presence | temporary per-client state, never persisted, gone on disconnect | `awarenessProtocol.Awareness` and `removeAwarenessStates` in `server/index.js` |
-| envelope | the framing tagging a message as sync (type 0) or presence (type 1) | `envelope(type, write)` in `server/index.js` |
-| DocumentError | an error carrying a status, so validation closes 1008 and storage 1011 | `DocumentError` in `server/store.js` |
-| shared text | the one named Yjs type the editor binds to | `doc.getText('markdown-content')` in `server/store.js` |
+| metadata version | integer guarding rename and delete; mismatch → 409 | `checkVersion`, `server/store.js:19-22` |
+| tombstone | a stored record with `deleted: true` that reserves the id forever | `delete`, `server/store.js:83-89` |
+| candidate document | a scratch `Y.Doc` used to validate an update before it touches live state | `applyUpdate`, `server/store.js:90-107` |
+| room | per-document object holding sockets, awareness, and presence owners | `roomFor`, `server/index.js:83-100` |
+| envelope | first varuint of a WebSocket message: 0 = sync, 1 = awareness, 3 = awareness query | `server/index.js:203`, `:222`, `:268` |
+| sync step 1 / step 2 | "here is my state vector" / "here is what you are missing" | `server/index.js:208-221` |
+| awareness | per-connection presence (name, colour), removed on disconnect | `server/index.js:222-267`, `:290-299` |
+| `DocumentError` | error carrying an HTTP status; anything else is treated as unexpected | `server/store.js:6-8` |
+| shared text | the one Y.Text both sides bind to: `getText('markdown-content')` | `server/store.js:52`, `client/src/App.tsx:121` |
 
 ## Start locally
 
-**Before anything else:** copy `.env.example` where the README says and set the two URLs; every "cannot connect" report in this course comes from skipping it. The `docker-compose.yml` and `Dockerfile.*` at the root are unverified scaffolding (Docker was not run in the recorded verification); start with Node locally, not with Docker.
-
-Use a Node version compatible with the checked-in lockfiles. Delivery verification used Node 22.16.0 and npm 10.9.2. From the project root:
+Node 22.16.0 and npm 10.9.2 were used for the recorded verification. No `.env` file is needed: the server defaults to `127.0.0.1:1234` and the client to `ws://127.0.0.1:1234`. The `.env.example` files are references only; Node does not load them.
 
 ```powershell
-npm.cmd run install:all        # = npm ci in client, server and the root
+npm.cmd run install:all        # npm ci in client, server and the root
 npm.cmd run dev:server
 ```
 
-In a second terminal, run `npm.cmd run dev:client` and open `http://127.0.0.1:5173`. The server defaults to loopback port 1234 and stores document records in `server/data`. To use a separate learning directory, set `DATA_DIR` in the server terminal before starting it. The sample environment file is a reference; Node's entrypoint does not automatically load it.
+In a second terminal run `npm.cmd run dev:client` and open `http://127.0.0.1:5173`. Documents are stored in `server/data/` unless `DATA_DIR` is set. Use a separate `DATA_DIR` for experiments. The Docker files are unverified scaffolding.
 
-Create or join a room using a short ID such as `learning-notes`. The UI creates a new document if that ID is unused, or opens the existing document. Open a second tab and join the same room. Type in either editor and observe the other tab. Rename the title, cancel a deletion, then use a disposable room to try confirmed deletion. A deleted ID stays reserved so an old reconnecting client cannot recreate it with stale content.
+Open two tabs, join the same room id (for example `learning-notes`), wait for **Live**, and type in either tab.
 
-Run `npm.cmd run test:server` for backend cases. Run `npx.cmd playwright install chromium` once for the matching browser, then `npm.cmd run verify` for backend tests, lint, TypeScript/build, and browser tests. Browser tests use separate ports and a test data directory; see the [verification guide](VERIFICATION.md) for evidence and boundaries.
+## Route
 
-## Learning sequence
+| Chapter | You will |
+| --- | --- |
+| [01-CODEBASE-MAP](01-CODEBASE-MAP.md) | follow one HTTP command and one content edit through the code |
+| [02-CONCEPTS](02-CONCEPTS.md) | separate versioned metadata, CRDT content, presence, and "Live" |
+| [03-WORKED-CHANGE](03-WORKED-CHANGE.md) | read the persist-before-publish and presence-echo fixes |
+| [04-TESTING-AND-DEBUGGING](04-TESTING-AND-DEBUGGING.md) | learn what the 17 server tests and 8 browser tests prove |
+| [05-PRACTICE](05-PRACTICE.md) | exercises, easy → hard, each with a Check |
+| [06-SOLUTIONS-AND-REVIEW](06-SOLUTIONS-AND-REVIEW.md) | solutions and a review rubric |
+| [07-TRACE-LAB](07-TRACE-LAB.md) | drive the running app and the HTTP API by hand |
+| [VERIFICATION](VERIFICATION.md) | what was executed, when, and what was not |
+| [extended-course/](extended-course/README.md) | 30 short chapters that go deeper on each boundary |
 
-Read the [code map](01-CODEBASE-MAP.md), [concepts](02-CONCEPTS.md), and [worked changes](03-WORKED-CHANGE.md). Follow [testing and debugging](04-TESTING-AND-DEBUGGING.md) and the [trace lab](07-TRACE-LAB.md). Attempt the [practice ladder](05-PRACTICE.md), then use [solution guidance](06-SOLUTIONS-AND-REVIEW.md) to review your reasoning.
+## Limits (stated once)
 
-Your review should explain why metadata versions differ from Yjs updates, why persistence happens before broadcasting accepted content, why presence is temporary, and why a Live connection is not a receipt proving every local keystroke reached disk. This remains a local shared lab with no authenticated ownership or multi-process storage coordination. The next exercises turn those explicit boundaries into a mid-level CRUD web-service design.
-
-
-## Extended collaboration course
-
-Continue with the [extended BuildWhiteboard course](extended-course/README.md): source-grounded traces, independent exercises, recovery incidents, and separate review guides.
+This is a single-process local lab: no authentication or document membership, origin checks only, synchronous whole-file writes with no fsync, no multi-process coordination, no per-edit save receipt, no full IME/remote-cursor handling, no tombstone cleanup.

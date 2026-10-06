@@ -13,8 +13,18 @@ Visual review found clipped text labels caused by old icon-width toolbar CSS. Th
 - [Desktop workspace](images/desktop.png)
 - [Narrow workspace](images/narrow.png)
 
-Central logs and structured results are retained under `astra-remaining-improvements/checks/whiteboard/`, with project delivery ID `092c5e5b7052`. The central report records finite file hashes and backups.
+The delivery logs (project delivery ID `092c5e5b7052`) were kept in a folder on the machine that did the repair; they are not part of this repo.
 
 This remains a local shared lab. It has no authenticated ownership, membership revocation, database, multi-process coordination, durable per-edit acknowledgment, complete IME/remote-cursor binding, tombstone retention policy, or document-history UI. Browser origin checks and user-controlled display names are not authentication. Live reports protocol synchronization and does not prove every local edit reached disk.
 
 Persistence uses synchronous whole-record writes and filesystem rename replacement. Tests cover ordinary local failures and restart behavior, not power-loss durability or every network filesystem. The sender may retain unaccepted local edits after a write failure and retry through reconnection. Tombstones prevent ID reuse but retain lifecycle metadata. Docker scaffolding was not executed because the daemon was unavailable. Keep these boundaries explicit when presenting the project or implementing the next CRUD web-service exercises.
+
+## Documentation refresh (2026-10-06)
+
+Checked from a fresh clone on Node 22.16.0 with **no dependencies installed** (installs were out of scope for this pass):
+
+- Counted tests in source: 17 `test(` cases in `server/test/documents.test.js`, 8 in `tests/collaboration.spec.ts` — the counts above still hold. The server and browser suites were **not** re-run.
+- `node --test astraupskill/extended-course/labs/acceptance-model.test.cjs` → `# pass 5`, `# fail 0`.
+- Exercises 2 and 3 in [05-PRACTICE](05-PRACTICE.md) were run verbatim and produce the outputs given in their Checks.
+- Exercises 4 and 6 add server tests; they were written against the current source but not executed, because they need `npm ci --prefix server`.
+- Every `file:line` citation in this course was checked to exist with a script; key ones were read against the source.
